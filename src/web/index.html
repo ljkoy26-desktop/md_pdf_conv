@@ -101,6 +101,7 @@
     <input id="file" type="file" multiple accept=".md,.markdown,.txt,text/markdown,image/*" hidden>
     <button id="sample" type="button">샘플</button>
     <select id="doc" aria-label="문서 선택" hidden></select>
+    <button id="batch" type="button" title="열린 폴더의 .md 전부를 현재 테마·용지 설정으로 PDF 변환 → ZIP 하나로 저장" hidden>일괄 PDF</button>
   </div>
 
   <div class="seg" role="group" aria-label="보기 방식">
@@ -137,7 +138,8 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const src = $('src'), preview = $('preview'), main = $('main'), statusEl = $('status'), imagesEl = $('images');
-  const titleEl = $('title'), themeEl = $('theme'), paperEl = $('paper'), hfEl = $('hf'), pdfBtn = $('pdf'), docEl = $('doc');
+  const titleEl = $('title'), themeEl = $('theme'), paperEl = $('paper'), hfEl = $('hf'), pdfBtn = $('pdf'), docEl = $('doc'), batchBtn = $('batch');
+  let batchRunning = false;
 
   const IMG_RE = /\.(png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i;
   const MD_RE = /\.(md|markdown|txt)$/i;
@@ -280,6 +282,10 @@
     const paths = [...docs.keys()].sort((a, b) => a.localeCompare(b));
     docEl.innerHTML = paths.map((p) => `<option value="${p.replace(/"/g, '&quot;')}">${p.replace(/</g, '&lt;')}</option>`).join('');
     docEl.hidden = paths.length < 2;
+    if (!batchRunning) {
+      batchBtn.hidden = paths.length < 2;
+      batchBtn.textContent = `일괄 PDF (${paths.length})`;
+    }
   }
 
   async function openDoc(p) {
@@ -385,23 +391,146 @@
   });
 
   /* ---- PDF 다운로드 ---- */
+  function downloadBlob(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const a = Object.assign(document.createElement('a'), { href: url, download: name });
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
+  async function fetchPdf({ markdown, title, base: b }) {
+    const res = await fetch('/api/pdf', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ markdown, title, theme: themeEl.value || 'github', paper: paperEl.value, headerFooter: hfEl.checked, base: b }),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    return res.blob();
+  }
+
+  /* ---- 일괄 PDF → ZIP (무압축 ZIP 직접 작성: PDF는 이미 압축돼 있음) ---- */
+  const CRC_TABLE = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      t[n] = c >>> 0;
+    }
+    return t;
+  })();
+  function crc32(bytes) {
+    let c = 0xffffffff;
+    for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  }
+
+  /** entries: [{ name: '폴더/a.pdf', data: Uint8Array }] → Blob */
+  function makeZip(entries) {
+    const enc = new TextEncoder();
+    const d = new Date();
+    const time = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
+    const date = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+    const parts = [], central = [];
+    let offset = 0;
+    for (const { name, data } of entries) {
+      const nm = enc.encode(name), crc = crc32(data);
+      // 공통 필드: 버전, 플래그(0x0800 = 파일명 UTF-8), 무압축, 시각, CRC, 크기
+      const common = (v, o) => {
+        v.setUint16(o, 20, true); v.setUint16(o + 2, 0x0800, true); v.setUint16(o + 4, 0, true);
+        v.setUint16(o + 6, time, true); v.setUint16(o + 8, date, true); v.setUint32(o + 10, crc, true);
+        v.setUint32(o + 14, data.length, true); v.setUint32(o + 18, data.length, true);
+        v.setUint16(o + 22, nm.length, true);
+      };
+      const lh = new DataView(new ArrayBuffer(30));
+      lh.setUint32(0, 0x04034b50, true);
+      common(lh, 4);
+      parts.push(lh, nm, data);
+
+      const ch = new DataView(new ArrayBuffer(46));
+      ch.setUint32(0, 0x02014b50, true);
+      ch.setUint16(4, 20, true);
+      common(ch, 6);
+      ch.setUint32(42, offset, true);
+      central.push(ch, nm);
+      offset += 30 + nm.length + data.length;
+    }
+    const cdSize = central.reduce((s, p) => s + p.byteLength, 0);
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true);
+    end.setUint16(8, entries.length, true);
+    end.setUint16(10, entries.length, true);
+    end.setUint32(12, cdSize, true);
+    end.setUint32(16, offset, true);
+    return new Blob([...parts, ...central, end], { type: 'application/zip' });
+  }
+
+  let batchCancel = false;
+  batchBtn.addEventListener('click', async () => {
+    if (batchRunning) { batchCancel = true; batchBtn.textContent = '취소 중…'; return; }
+    const paths = [...docs.keys()].sort((a, b) => a.localeCompare(b));
+    if (!paths.length) return;
+    batchRunning = true;
+    batchCancel = false;
+
+    // 모든 파일이 같은 최상위 폴더 안에 있으면 그 폴더 이름을 ZIP 이름으로, ZIP 안에서는 생략
+    const top = paths[0].includes('/') ? paths[0].split('/')[0] + '/' : '';
+    const root = top && paths.every((p) => p.startsWith(top)) ? top : '';
+    const zipName = (root ? root.slice(0, -1) : 'md2pdf') + '-pdf.zip';
+
+    const current = docEl.value || (docs.size === 1 ? paths[0] : '');
+    const queue = [...paths], out = [], failed = [];
+    let done = 0;
+    const progress = () => {
+      batchBtn.textContent = `취소 (${done}/${paths.length})`;
+      setStatus(`일괄 PDF 변환 중 ${done}/${paths.length}`);
+    };
+    progress();
+
+    async function worker() {
+      while (queue.length && !batchCancel) {
+        const p = queue.shift();
+        try {
+          // 지금 열려 있는 문서는 편집 중인 내용으로 변환
+          const markdown = p === current ? src.value : await docs.get(p).text();
+          const title = baseName(p).replace(MD_RE, '');
+          const blob = await fetchPdf({ markdown, title, base: `/s/${sid}/${encPath(dirOf(p))}` });
+          out.push({ name: p.slice(root.length).replace(MD_RE, '') + '.pdf', data: new Uint8Array(await blob.arrayBuffer()) });
+        } catch (err) {
+          failed.push(`${p} (${err.message})`);
+        }
+        done++;
+        if (!batchCancel) progress();
+      }
+    }
+
+    try {
+      await Promise.all(Array.from({ length: Math.min(3, paths.length) }, worker));
+      if (batchCancel) {
+        setStatus(`일괄 변환 취소됨 (${out.length}개 완료된 상태에서 중단)`, true);
+      } else if (!out.length) {
+        setStatus(`일괄 변환 실패: ${failed.slice(0, 2).join(', ')}`, true);
+      } else {
+        out.sort((a, b) => a.name.localeCompare(b.name));
+        downloadBlob(makeZip(out), zipName);
+        const msg = [`${zipName} 저장됨 (PDF ${out.length}개)`];
+        if (failed.length) msg.push(`실패 ${failed.length}개: ${failed.slice(0, 2).join(', ')}`);
+        setStatus(msg.join(' · '), failed.length > 0);
+        if (failed.length) console.warn('일괄 PDF 실패 목록:\n' + failed.join('\n'));
+      }
+    } finally {
+      batchRunning = false;
+      fillDocSelect();
+    }
+  });
+
   pdfBtn.addEventListener('click', async () => {
     pdfBtn.disabled = true;
     setStatus('PDF 생성 중…');
     try {
       const title = (titleEl.value || 'document').trim();
-      const res = await fetch('/api/pdf', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ markdown: src.value, title, theme: themeEl.value || 'github', paper: paperEl.value, headerFooter: hfEl.checked, base }),
-      });
-      if (!res.ok) throw new Error(await res.text());
-      const url = URL.createObjectURL(await res.blob());
-      const a = Object.assign(document.createElement('a'), { href: url, download: `${title}.pdf` });
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      downloadBlob(await fetchPdf({ markdown: src.value, title, base }), `${title}.pdf`);
       setStatus(`${title}.pdf 저장됨`);
     } catch (err) {
       setStatus('PDF 생성 실패: ' + err.message, true);
