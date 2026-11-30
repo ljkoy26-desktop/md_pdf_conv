@@ -59,4 +59,10 @@ If Not ServerUp() Then
   End If
 End If
 
-sh.Run url
+' /nobrowser: start the server only (used by the Startup shortcut)
+Dim openBrowser, a
+openBrowser = True
+For Each a In WScript.Arguments
+  If LCase(a) = "/nobrowser" Then openBrowser = False
+Next
+If openBrowser Then sh.Run url
