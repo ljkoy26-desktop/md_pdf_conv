@@ -340,7 +340,8 @@
     e.target.value = '';
   });
   $('folder').addEventListener('change', (e) => {
-    run(openEntries([...e.target.files].map((f) => ({ path: f.webkitRelativePath || f.name, file: f }))));
+    const files = [...e.target.files].filter((f) => !/\.txt$/i.test(f.name));
+    run(openEntries(files.map((f) => ({ path: f.webkitRelativePath || f.name, file: f }))));
     e.target.value = '';
   });
 
