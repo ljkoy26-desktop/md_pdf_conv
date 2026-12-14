@@ -3,7 +3,7 @@ import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { renderHtml, printPdf, launchBrowser, listThemes, KATEX_DIR, PAPER_SIZES } from './converter.js';
+import { renderHtml, printPdf, launchBrowser, listThemes, KATEX_DIR, MERMAID_DIR, PAPER_SIZES } from './converter.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.join(__dirname, 'web');
@@ -142,6 +142,7 @@ function docOptions(body, extra = {}) {
     title: body.title || 'document',
     baseHref: resolveBase(body.base),
     katexHref: ORIGIN + '/assets/katex',
+    mermaidHref: ORIGIN + '/assets/mermaid',
     ...extra,
   };
 }
@@ -193,6 +194,7 @@ async function handle(req, res) {
     if (p === '/' || p === '/index.html') return serveStatic(res, WEB_DIR, 'index.html');
     if (p === '/favicon.ico' || p === '/favicon.svg') return serveStatic(res, WEB_DIR, 'favicon.svg');
     if (p.startsWith('/assets/katex/')) return serveStatic(res, KATEX_DIR, p.slice('/assets/katex/'.length));
+    if (p === '/assets/mermaid/mermaid.min.js') return serveStatic(res, MERMAID_DIR, 'mermaid.min.js');
     if (p.startsWith('/samples/')) return serveStatic(res, SAMPLES_DIR, p.slice('/samples/'.length), UPLOAD_HEADERS);
     if (p === '/api/sample') return send(res, 200, await readFile(path.join(SAMPLES_DIR, 'sample.md'), 'utf8'));
     if (p === '/api/config') return send(res, 200, JSON.stringify({ paperSizes: PAPER_SIZES, themes: await listThemes() }), 'application/json');

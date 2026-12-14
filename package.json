@@ -30,6 +30,7 @@
     "marked": "^18.2.1",
     "marked-highlight": "^2.2.4",
     "marked-katex-extension": "^5.1.13",
+    "mermaid": "^12.4.1",
     "puppeteer": "^25.18.1"
   },
   "allowScripts": {

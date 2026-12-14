@@ -13,6 +13,8 @@ const THEMES_DIR = path.join(__dirname, 'themes');
 const HLJS_STYLES_DIR = path.dirname(fileURLToPath(import.meta.resolve('highlight.js/styles/github.css')));
 /** katex.min.css 와 fonts/ 가 들어있는 폴더 */
 export const KATEX_DIR = path.dirname(fileURLToPath(import.meta.resolve('katex')));
+/** mermaid.min.js 가 들어있는 폴더 */
+export const MERMAID_DIR = path.dirname(fileURLToPath(import.meta.resolve('mermaid')));
 
 export const PAPER_SIZES = ['A4', 'A3', 'A5', 'Letter', 'Legal'];
 // 위·아래 여백은 머리글/쪽번호 영역, 좌우 여백은 본문 padding 으로 처리
@@ -32,6 +34,15 @@ const marked = new Marked(
   }),
   // $인라인$ , $$블록$$ 수식
   markedKatex({ throwOnError: false, nonStandard: true }),
+  // ```mermaid 블록 → 브라우저에서 mermaid.js 가 다이어그램으로 그림
+  {
+    renderer: {
+      code(token) {
+        if (token.lang !== 'mermaid') return false;
+        return `<pre class="mermaid">${token.escaped ? token.text : escapeHtml(token.text)}</pre>`;
+      },
+    },
+  },
 );
 
 export function escapeHtml(s) {
@@ -86,10 +97,17 @@ async function loadTheme(theme) {
  * @param {object} o
  * @param {string} o.baseHref   상대 경로(이미지 등)의 기준 URL
  * @param {string} o.katexHref  KaTeX 폴더 URL (katex.min.css + fonts/)
+ * @param {string} o.mermaidHref mermaid 폴더 URL (mermaid.min.js)
  * @param {string} [o.extraCss] 추가 CSS (웹 미리보기용 등)
  */
-export async function renderHtml(markdown, { theme = 'github', baseHref, katexHref, title = 'document', extraCss = '' }) {
+export async function renderHtml(markdown, { theme = 'github', baseHref, katexHref, mermaidHref, title = 'document', extraCss = '' }) {
   const body = await marked.parse(markdown);
+  // window.__mermaid: 렌더 완료 Promise (PDF 출력 전에 기다림)
+  const mermaidJs = body.includes('<pre class="mermaid">')
+    ? `<script src="${escapeHtml(mermaidHref)}/mermaid.min.js"></script>
+<script>mermaid.initialize({ startOnLoad: false, theme: ${JSON.stringify(theme.includes('dark') ? 'dark' : 'default')} });
+window.__mermaid = mermaid.run().catch((e) => console.error(e));</script>`
+    : '';
   const { baseCss, themeCss, hljsCss } = await loadTheme(theme);
 
   return `<!doctype html>
@@ -104,7 +122,7 @@ ${baseHref ? `<base href="${escapeHtml(baseHref)}">` : ''}
 <style>${themeCss}</style>
 ${extraCss ? `<style>${extraCss}</style>` : ''}
 </head>
-<body><article class="markdown-body">${body}</article></body>
+<body><article class="markdown-body">${body}</article>${mermaidJs}</body>
 </html>`;
 }
 
@@ -139,6 +157,7 @@ export async function printPdf(browser, source, { paper = 'A4', title = 'documen
     if (source.url) await page.goto(source.url, { waitUntil: 'networkidle0' });
     else await page.setContent(source.html, { waitUntil: 'networkidle0' });
     await page.addStyleTag({ content: `body { padding: 0 ${MARGIN_X}; }` });
+    await page.evaluate(() => window.__mermaid);
     await page.evaluate(() => document.fonts.ready);
     const colors = await page.evaluate(() => {
       const s = getComputedStyle(document.documentElement);
@@ -174,6 +193,7 @@ export async function convertFile(inputPath, outputPath, { theme = 'github', pap
     title,
     baseHref: pathToFileURL(path.dirname(absInput) + path.sep).href,
     katexHref: pathToFileURL(KATEX_DIR).href,
+    mermaidHref: pathToFileURL(MERMAID_DIR).href,
   });
 
   // file:// 로 열어야 로컬 이미지·폰트가 로드됨 → 임시 HTML 파일 사용
